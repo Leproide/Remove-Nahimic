@@ -17,13 +17,17 @@ divergent scripts (`Remove-Nahimic-EN.ps1`, `Remove-Nahimic-ITA.ps1`).
 4. Removes registry keys and registered APOs (`SS3Config`, `FxProperties`,
    `AudioProcessingObjects`), after backing up the audio device class to the
    Desktop.
-5. Removes drivers from the Driver Store and removes PnP devices.
+5. Exports, then removes drivers from the Driver Store and removes PnP devices.
+   The base driver of a real device is never removed; if the sound card loses
+   its vendor driver anyway, the script reinstalls it from the export.
 6. Deletes leftover files and folders (`takeown` + ACL-deny fallback for locked
    files), **with a hard guard that refuses to touch protected system roots**.
 7. Removes matching scheduled tasks.
-8. Hides pending Nahimic/Sonic Windows Update entries (WUA COM API).
-9. *(optional)* Blacklists Hardware IDs and installs the `NahimicPolicyGuard`
-   startup task to survive Windows feature updates.
+8. Hides pending Nahimic/Sonic Windows Update entries (WUA COM API), including
+   optional and superseded versions.
+9. *(on by default, `-SkipBlacklist` disables it)* Blacklists Hardware IDs and
+   installs the `NahimicPolicyGuard` task (startup + daily), which re-applies the
+   blacklist and hides newly published Nahimic driver updates.
 
 ## Requirements
 
@@ -50,7 +54,10 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
 # One-shot clean WITHOUT the permanent HW-ID block / guard task:
 .\Remove-Nahimic.ps1 -SkipBlacklist
 
-# Skip the audio-class registry backup (not recommended):
+# Also target Elevoc audio components:
+.\Remove-Nahimic.ps1 -IncludeElevoc
+
+# Skip the registry and driver backups (not recommended):
 .\Remove-Nahimic.ps1 -NoBackup
 ```
 
@@ -60,7 +67,8 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
 |------------------|---------|--------------------------------------------------------------------|
 | `-Language`      | `auto`  | `auto` \| `en` \| `it`. `auto` uses the current UI culture.        |
 | `-SkipBlacklist` | off     | Clean only; do not apply the permanent block or the guard task.    |
-| `-NoBackup`      | off     | Skip the audio-class registry export.                              |
+| `-NoBackup`      | off     | Skip the audio-class registry export and the driver export.        |
+| `-IncludeElevoc` | off     | Also target Elevoc (different vendor, may handle the microphone).  |
 | `-WhatIf`        | —       | Preview every destructive action without performing it.            |
 | `-Confirm`       | —       | Prompt before each destructive action.                             |
 
@@ -68,7 +76,17 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
 
 Every run writes a transcript to the Desktop:
 `RemoveNahimic_<timestamp>.log`. The audio-class backup (unless `-NoBackup`)
-is `AudioClass_backup_<timestamp>.reg`, also on the Desktop.
+is `AudioClass_backup_<timestamp>.reg`, also on the Desktop, together with
+`NahimicDriverBackup_<timestamp>` (`Removed` = deleted packages, `VendorAudio` =
+the sound card's own driver).
+
+The `.reg` file contains settings only, **not drivers**: importing it cannot bring
+back a missing driver or make Windows Update offer it again. To restore drivers:
+
+```powershell
+# Elevated PowerShell. VendorAudio only: "Removed" would reinstall Nahimic.
+pnputil /add-driver "<backup folder>\VendorAudio\*.inf" /subdirs /install
+```
 
 ## Notes on reliability
 
@@ -107,16 +125,20 @@ gpupdate /force
 Then reinstall the Realtek driver (Device Manager → the flagged device →
 *Update driver*, or re-run the OEM/Realtek audio package) and reboot. The audio
 device class backup written to your Desktop (`AudioClass_backup_*.reg`) can
-restore endpoint properties if needed.
+restore endpoint properties if needed, but it does not contain any driver.
 
 ### What changed
 
 The deny list is now built through a strict allowlist (`Test-SafeNahimicHwId`):
 only unmistakable Nahimic/Sonic **software component** IDs (`SWC\...AID_NAHIMIC`,
-`SWC\...AID_SONICSTUDIO`, `ROOT\NAHIMIC*`, `ROOT\SONICSTUDIO`, `ROOT\ASTUDIO`)
-are accepted. Any real-hardware enumerator — `HDAUDIO\`, `PCI\`, `ACPI\`,
+`SWC\...AID_SONICSTUDIO`, `SWC\VEN_AVOL&AID_*`, `SWC\VEN_AAF&AID_AVONH*`, `ROOT\NAHIMIC*`, `ROOT\SONICSTUDIO`, `ROOT\ASTUDIO`)
+are accepted. Any real-hardware enumerator — `HDAUDIO\`, `INTELAUDIO\`, `PCI\`, `ACPI\`,
 `USB\`, `HID\`, `SWD\` — is hard-rejected and logged, so the physical sound
 card can never be blocked.
+
+Nahimic packages published for the codec's own ID (for example
+`A-Volute - Extension`) therefore cannot be blacklisted: they are hidden in
+Windows Update instead, and the guard task hides new versions.
 
 ## Reverting the permanent block
 
