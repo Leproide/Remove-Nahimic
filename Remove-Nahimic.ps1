@@ -48,7 +48,12 @@
     block.
 
     .PARAMETER NoBackup
-    Skip the audio-class registry export (not recommended).
+    Skip the audio-class registry export and the driver package export
+    (not recommended: a removed driver can then not be restored).
+
+    .PARAMETER IncludeElevoc
+    Also target Elevoc audio components. Off by default: Elevoc is a different
+    vendor and may provide microphone processing on some laptops.
 
     .NOTES
     Requires administrator privileges. A reboot prompt is shown at the end.
@@ -61,7 +66,9 @@ param(
 
     [switch]$SkipBlacklist,
 
-    [switch]$NoBackup
+    [switch]$NoBackup,
+
+    [switch]$IncludeElevoc
 )
 
 Set-StrictMode -Version Latest
@@ -106,8 +113,14 @@ $L = @{
         no_updates        = 'No pending updates found'
         wu_unavailable    = 'WUA COM API unavailable: {0}'
         wu_manual         = '    Hide the updates manually via Windows Update or Windows Update MiniTool.'
-        guard_created     = "Task 'NahimicPolicyGuard' created (runs at startup as SYSTEM)"
+        guard_created     = "Task 'NahimicPolicyGuard' created (runs at startup and daily as SYSTEM)"
         protected_path    = 'REFUSED (protected system path): {0}'
+        drv_protected     = 'KEPT {0}: it is the driver of a real device ({1}). Install the vendor audio driver first, then re-run.'
+        drv_nobackup      = 'KEPT {0}: export failed, refusing to delete without a backup (-NoBackup overrides)'
+        drv_backup        = 'Driver packages exported to: {0}'
+        codec_lost        = 'Audio device lost its vendor driver ({0}): {1}. Restoring from backup...'
+        codec_ok          = 'Vendor audio driver still in place / restored'
+        codec_fail        = 'Vendor audio driver NOT restored. Reboot, then run: pnputil /add-driver "{0}\*.inf" /subdirs /install'
         hwid_rejected     = 'Skipped unsafe HW ID (would block real hardware): {0}'
         transcript        = 'Log: {0}'
     }
@@ -141,8 +154,14 @@ $L = @{
         no_updates        = 'Nessun aggiornamento in sospeso'
         wu_unavailable    = 'API COM WUA non disponibile: {0}'
         wu_manual         = '    Nascondere gli aggiornamenti manualmente tramite Windows Update o Windows Update MiniTool.'
-        guard_created     = "Attivita 'NahimicPolicyGuard' creata (esegue all'avvio come SYSTEM)"
+        guard_created     = "Attivita 'NahimicPolicyGuard' creata (esegue all'avvio e ogni giorno come SYSTEM)"
         protected_path    = 'RIFIUTATO (percorso di sistema protetto): {0}'
+        drv_protected     = 'MANTENUTO {0}: e il driver di un dispositivo reale ({1}). Installare prima il driver audio del produttore, poi rieseguire.'
+        drv_nobackup      = 'MANTENUTO {0}: esportazione fallita, non elimino senza backup (-NoBackup per forzare)'
+        drv_backup        = 'Pacchetti driver esportati in: {0}'
+        codec_lost        = 'Il dispositivo audio ha perso il driver del produttore ({0}): {1}. Ripristino dal backup...'
+        codec_ok          = 'Driver audio del produttore presente / ripristinato'
+        codec_fail        = 'Driver audio del produttore NON ripristinato. Riavviare, poi eseguire: pnputil /add-driver "{0}\*.inf" /subdirs /install'
         hwid_rejected     = 'HW ID non sicuro ignorato (bloccherebbe hardware reale): {0}'
         transcript        = 'Log: {0}'
     }
@@ -176,6 +195,7 @@ function Write-Skipped {
 #  Central matching pattern - extend here to widen cleanup scope
 # ============================================================================
 $TARGET = 'Nahimic|A[-_ ]Volute|NhNotif|\bA[-_ ]?Studio\b|Sonic[-_ ]?Studio|SonicSuite|NahimicAPO'
+if ($IncludeElevoc) { $TARGET += '|Elevoc' }
 
 # ============================================================================
 #  Protected-path guard
@@ -242,15 +262,65 @@ function Test-SafeNahimicHwId {
 
     # Hard reject: any real audio-hardware enumerator. Blocking these kills
     # the physical sound card (this is the exact bug being fixed).
-    if ($Id -match '(?i)^(HDAUDIO|PCI|ACPI|USB|HID|SWD)\\') { return $false }
+    if ($Id -match '(?i)^(HDAUDIO|INTELAUDIO|PCI|ACPI|USB|HID|SWD)\\') { return $false }
 
     # Accept ONLY Nahimic/Sonic software components:
     #   SWC\...AID_NAHIMIC / AID_SONICSTUDIO   (APO software component)
     if ($Id -match '(?i)^SWC\\.*AID_(NAHIMIC|SONICSTUDIO)') { return $true }
+    #   SWC\VEN_AVOL&AID_xxxx, SWC\VEN_AAF&AID_AVONH...  (the IDs the A-Volute
+    #   APO packages really use; VEN_AVOL is A-Volute's own vendor code)
+    if ($Id -match '(?i)^SWC\\(VEN_AVOL&AID_[0-9A-F]{4}|VEN_AAF&AID_AVONH\w+)$') { return $true }
     #   ROOT\<nahimic|sonicstudio|astudio|...>  (virtual root enumerations)
     if ($Id -match '(?i)^ROOT\\(NAHIMIC|SONICSTUDIO|ASTUDIO|NahimicBTLink|NahimicXVAD|Nahimic_Mirroring)') { return $true }
 
     return $false
+}
+
+# ============================================================================
+#  Driver package helpers
+# ============================================================================
+
+# Reads Provider / Class from %windir%\INF\oemNN.inf. INF keywords are never
+# translated, so unlike pnputil text this works on every Windows language.
+function Get-InfInfo {
+    param([string]$Inf)
+
+    $info = [pscustomobject]@{ Inf = $Inf; Provider = ''; Class = ''; Catalog = '' }
+    $lines = Get-Content -LiteralPath (Join-Path $env:SystemRoot "INF\$Inf") -ErrorAction SilentlyContinue
+    $section = ''; $version = @{}; $strings = @{}
+    foreach ($l in $lines) {
+        if ($l -match '^\s*\[([^\]]+)\]') { $section = $Matches[1].Trim(); continue }
+        if ($section -ne 'Version' -and $section -ne 'Strings') { continue }
+        if ($l -match '^\s*([^;=\s][^;=]*?)\s*=\s*("[^"]*"|[^;]*)') {
+            $k = $Matches[1]; $v = $Matches[2].Trim().Trim('"')
+            if ($section -eq 'Version') { $version[$k] = $v } else { $strings[$k] = $v }
+        }
+    }
+    $resolve = {
+        param($v)
+        if ($v -match '^%([^%]+)%$' -and $strings.ContainsKey($Matches[1])) { $strings[$Matches[1]] } else { "$v" }
+    }
+    $info.Provider = & $resolve $version['Provider']
+    $info.Class    = & $resolve $version['Class']
+    $info.Catalog  = (@($version.Keys | Where-Object { $_ -like 'CatalogFile*' } | ForEach-Object { $version[$_] }) -join ' ')
+    return $info
+}
+
+# True for devices that exist only in software (APO components, virtual root
+# devices, endpoints). Everything else is treated as real hardware.
+function Test-SoftwareDevice {
+    param([string]$DeviceId)
+    return ($DeviceId -match '(?i)^(SWC|SWD|ROOT)\\')
+}
+
+# Exports one package to its own subfolder; $true only if an INF really landed.
+function Export-DriverPackage {
+    param([string]$Inf, [string]$Root)
+    $dir = Join-Path $Root ([IO.Path]::GetFileNameWithoutExtension($Inf))
+    try { New-Item -ItemType Directory -Path $dir -Force -ErrorAction Stop | Out-Null } catch { return $false }
+    & pnputil /export-driver $Inf $dir 2>&1 | Out-Null
+    if ($LASTEXITCODE -ne 0) { return $false }
+    return [bool](Get-ChildItem -LiteralPath $dir -Filter '*.inf' -Recurse -ErrorAction SilentlyContinue)
 }
 
 # ============================================================================
@@ -375,31 +445,47 @@ Get-AppxPackage -AllUsers -ErrorAction SilentlyContinue |
     Where-Object { $_.Name -match $TARGET -or $_.PackageFullName -match $TARGET } |
     ForEach-Object {
         if ($PSCmdlet.ShouldProcess($_.Name, 'Remove AppX package')) {
-            Write-Host "    Removing AppX: $($_.Name)" -ForegroundColor Yellow
+            # Inside catch, $_ is the error record: keep the package in a variable.
+            $pkg = $_
+            Write-Host "    Removing AppX: $($pkg.Name)" -ForegroundColor Yellow
             try {
-                Remove-AppxPackage -Package $_.PackageFullName -AllUsers -ErrorAction Stop
-                Write-OK "AppX removed: $($_.Name)"
+                Remove-AppxPackage -Package $pkg.PackageFullName -AllUsers -ErrorAction Stop
+                Write-OK "AppX removed: $($pkg.Name)"
                 $appxRemoved++
             } catch {
-                Write-Warn "Could not remove AppX '$($_.Name)': $_"
+                Write-Warn "Could not remove AppX '$($pkg.Name)' for all users: $_"
+                try {
+                    Remove-AppxPackage -Package $pkg.PackageFullName -ErrorAction Stop
+                    Write-OK "AppX removed for the current user only: $($pkg.Name)"
+                    $appxRemoved++
+                } catch {
+                    Write-Warn "Could not remove AppX '$($pkg.Name)': $_"
+                }
             }
         }
     }
 
-Get-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue |
-    Where-Object { $_.DisplayName -match $TARGET -or $_.PackageName -match $TARGET } |
-    ForEach-Object {
-        if ($PSCmdlet.ShouldProcess($_.DisplayName, 'Remove provisioned AppX')) {
-            Write-Host "    Removing provisioned AppX: $($_.DisplayName)" -ForegroundColor Yellow
-            try {
-                Remove-AppxProvisionedPackage -Online -PackageName $_.PackageName -ErrorAction Stop | Out-Null
-                Write-OK "Provisioned AppX removed: $($_.DisplayName)"
-                $appxRemoved++
-            } catch {
-                Write-Warn "Could not remove provisioned AppX '$($_.DisplayName)': $_"
-            }
+# The DISM cmdlets can fail with "Class not registered" under PowerShell 7:
+# fall back to dism.exe (/English keeps its output parseable).
+$provisioned = @()
+try {
+    $provisioned = @(Get-AppxProvisionedPackage -Online -ErrorAction Stop | ForEach-Object { $_.PackageName })
+} catch {
+    $provisioned = @(& dism.exe /English /Online /Get-ProvisionedAppxPackages 2>&1 |
+        ForEach-Object { if ("$_" -match '^\s*PackageName\s*:\s*(\S+)\s*$') { $Matches[1] } })
+    if ($LASTEXITCODE -ne 0) { Write-Warn "Could not list provisioned AppX packages (dism exit code $LASTEXITCODE)" }
+}
+foreach ($pkgName in ($provisioned | Where-Object { $_ -match $TARGET })) {
+    if ($PSCmdlet.ShouldProcess($pkgName, 'Remove provisioned AppX')) {
+        & dism.exe /English /Online /Remove-ProvisionedAppxPackage "/PackageName:$pkgName" 2>&1 | Out-Null
+        if ($LASTEXITCODE -eq 0 -or $LASTEXITCODE -eq 3010) {
+            Write-OK "Provisioned AppX removed: $pkgName"
+            $appxRemoved++
+        } else {
+            Write-Warn "Could not remove provisioned AppX '$pkgName' (dism exit code $LASTEXITCODE)"
         }
     }
+}
 if ($appxRemoved -gt 0) { Mark 'appx' }
 
 # ============================================================================
@@ -610,6 +696,7 @@ foreach ($ar in $apoRegPaths) {
     Get-ChildItem -Path $ar -ErrorAction SilentlyContinue | ForEach-Object {
         $friendly  = (Get-ItemProperty -Path $_.PSPath -Name 'FriendlyName' -ErrorAction SilentlyContinue).FriendlyName
         $copyright = (Get-ItemProperty -Path $_.PSPath -Name 'Copyright'    -ErrorAction SilentlyContinue).Copyright
+        $apoName   = $_.PSChildName
         if (($friendly -and $friendly -match $TARGET) -or ($copyright -and $copyright -match $TARGET)) {
             if ($PSCmdlet.ShouldProcess($_.PSChildName, 'Remove APO registration')) {
                 try {
@@ -617,7 +704,7 @@ foreach ($ar in $apoRegPaths) {
                     Write-OK "APO registration removed: $($_.PSChildName) ($friendly)"
                     $apoChanged++
                 } catch {
-                    Write-Warn "Could not remove APO registration '$($_.PSChildName)': $_"
+                    Write-Warn "Could not remove APO registration '$apoName': $_"
                 }
             }
         }
@@ -646,24 +733,40 @@ Write-Step $M.step_drivers
 
 $infFiles = New-Object System.Collections.Generic.HashSet[string]
 
+# Snapshot BEFORE removing anything: which driver each device uses (to protect
+# and restore the real codec driver) and the Nahimic hardware IDs (once the
+# devices are gone, the blacklist step could no longer read them).
+$signedDrivers = $null
+try { $signedDrivers = @(Get-CimInstance -ClassName Win32_PnPSignedDriver -ErrorAction Stop) } catch {
+    Write-Warn "CIM driver enumeration failed, using INF files and pnputil only: $_"
+}
+$liveIds = @(Get-PnpDevice -ErrorAction SilentlyContinue |
+    Where-Object { $_.FriendlyName -match $TARGET } |
+    ForEach-Object { $_.HardwareID } | Where-Object { $_ })
+$codecBefore = @($signedDrivers | Where-Object {
+    $_ -and $_.DeviceClass -eq 'MEDIA' -and $_.InfName -match '^oem\d+\.inf$' -and
+    -not (Test-SoftwareDevice $_.DeviceID) -and "$($_.DriverProviderName)" -notmatch $TARGET })
+
 # Primary: CIM. InfName gives us oemNN.inf directly; match on provider /
 # device / driver-provider-name fields (all invariant property names).
-try {
-    Get-CimInstance -ClassName Win32_PnPSignedDriver -ErrorAction Stop |
-        Where-Object {
-            ($_.DeviceName         -and $_.DeviceName         -match $TARGET) -or
-            ($_.DriverProviderName -and $_.DriverProviderName -match $TARGET) -or
-            ($_.FriendlyName       -and $_.FriendlyName       -match $TARGET) -or
-            ($_.InfName            -and $_.InfName            -match $TARGET)
-        } |
-        ForEach-Object {
-            if ($_.InfName -and $_.InfName -match '^(oem\d+\.inf)$') {
-                [void]$infFiles.Add($Matches[1])
-            }
-        }
-} catch {
-    Write-Warn "CIM driver enumeration failed, falling back to pnputil parse: $_"
-}
+$signedDrivers |
+    Where-Object {
+        $_ -and (
+        ($_.DeviceName         -and $_.DeviceName         -match $TARGET) -or
+        ($_.DriverProviderName -and $_.DriverProviderName -match $TARGET) -or
+        ($_.FriendlyName       -and $_.FriendlyName       -match $TARGET))
+    } |
+    ForEach-Object {
+        if ($_.InfName -and $_.InfName -match '^(oem\d+\.inf)$') { [void]$infFiles.Add($Matches[1].ToLowerInvariant()) }
+    }
+
+# Packages not bound as base driver (extensions, leftovers): read the INFs.
+Get-ChildItem -Path (Join-Path $env:SystemRoot 'INF') -Filter 'oem*.inf' -ErrorAction SilentlyContinue |
+    Where-Object { $_.Name -match '^oem\d+\.inf$' } |
+    ForEach-Object {
+        $i = Get-InfInfo $_.Name
+        if ($i.Provider -match $TARGET -or $i.Catalog -match $TARGET) { [void]$infFiles.Add($_.Name.ToLowerInvariant()) }
+    }
 
 # Fallback: parse pnputil for both EN and IT field labels, in case CIM missed
 # a driver that is in the store but not bound to a present device.
@@ -681,18 +784,52 @@ foreach ($line in $driverList) {
     if ($currentInf) {
         if ($line -match "($providerRegex)\s*:\s*.*($TARGET)" -or
             $line -match "($originalRegex)\s*:\s*\S*($TARGET)\S*") {
-            [void]$infFiles.Add($currentInf)
+            [void]$infFiles.Add($currentInf.ToLowerInvariant())
             $currentInf = $null
         }
     }
 }
 
+$driverBackup = Join-Path $desktop ("NahimicDriverBackup_{0}" -f (Get-Date -Format 'yyyyMMdd_HHmmss'))
+$codecBackup  = Join-Path $driverBackup 'VendorAudio'
+$codecSaved   = $false
+$keptDrivers  = 0
+
 if ($infFiles.Count -eq 0) {
     Write-Skipped $M.no_drivers
 } else {
     $drvRemoved = 0
+    if (-not $NoBackup -and $codecBefore.Count -gt 0 -and
+        $PSCmdlet.ShouldProcess($codecBackup, 'Export vendor audio driver packages')) {
+        foreach ($c in ($codecBefore | ForEach-Object { $_.InfName } | Sort-Object -Unique)) {
+            if (Export-DriverPackage -Inf $c -Root $codecBackup) { $codecSaved = $true }
+            else { Write-Warn "Could not export vendor audio driver $c" }
+        }
+    }
+
     foreach ($inf in $infFiles) {
+        $info = Get-InfInfo $inf
+        Write-Host "    ${inf}: provider='$($info.Provider)' class='$($info.Class)' catalog='$($info.Catalog)'" -ForegroundColor DarkGray
+
+        # Never pull the base driver from under real hardware. Extension INFs
+        # and APO components are not base drivers of physical devices.
+        $boundTo = @($signedDrivers | Where-Object { $_ -and $_.InfName -eq $inf -and -not (Test-SoftwareDevice $_.DeviceID) } |
+            ForEach-Object { $_.DeviceID })
+        if ($null -eq $signedDrivers -and $info.Class -notin @('Extension', 'SoftwareComponent', 'AudioProcessingObject')) {
+            $boundTo = @('unknown')
+        }
+        if ($boundTo.Count -gt 0) {
+            Write-Warn ($M.drv_protected -f $inf, ($boundTo -join ', '))
+            $keptDrivers++
+            continue
+        }
+
         if ($PSCmdlet.ShouldProcess($inf, 'Delete driver from Driver Store')) {
+            if (-not $NoBackup -and -not (Export-DriverPackage -Inf $inf -Root (Join-Path $driverBackup 'Removed'))) {
+                Write-Warn ($M.drv_nobackup -f $inf)
+                $keptDrivers++
+                continue
+            }
             Write-Host "    Force-removing: $inf" -ForegroundColor Yellow
             $pnpOut = & pnputil /delete-driver $inf /uninstall /force 2>&1
             $pnpOut | ForEach-Object { Write-Host "      $_" -ForegroundColor DarkGray }
@@ -713,6 +850,7 @@ if ($infFiles.Count -eq 0) {
         }
     }
     if ($drvRemoved -gt 0) { Mark 'drivers' }
+    if (Test-Path $driverBackup) { Write-OK ($M.drv_backup -f $driverBackup) }
 }
 
 # ============================================================================
@@ -723,6 +861,10 @@ $pnpRemoved = 0
 Get-PnpDevice -ErrorAction SilentlyContinue |
     Where-Object { $_.FriendlyName -match $TARGET } |
     ForEach-Object {
+        if (-not (Test-SoftwareDevice $_.InstanceId)) {
+            Write-Warn "Real device, not removed: $($_.FriendlyName) [$($_.InstanceId)]"
+            return
+        }
         if ($PSCmdlet.ShouldProcess($_.FriendlyName, 'Remove PnP device')) {
             Write-Host "    Removing: $($_.FriendlyName) [$($_.InstanceId)]" -ForegroundColor Yellow
             $o = & pnputil /remove-device "$($_.InstanceId)" 2>&1
@@ -737,6 +879,35 @@ Get-PnpDevice -ErrorAction SilentlyContinue |
         }
     }
 if ($pnpRemoved -gt 0) { Mark 'pnp' }
+
+# ============================================================================
+#  5b. Did the real sound card keep its vendor driver? If not, put it back.
+# ============================================================================
+function Get-LostCodec {
+    $now = @(Get-CimInstance -ClassName Win32_PnPSignedDriver -ErrorAction Stop)
+    foreach ($b in $codecBefore) {
+        $same = @($now | Where-Object { $_.DeviceID -eq $b.DeviceID -and $_.DriverProviderName -eq $b.DriverProviderName })
+        if ($same.Count -eq 0) { $b }
+    }
+}
+if (-not $WhatIfPreference -and $codecBefore.Count -gt 0 -and
+    ($script:Actions['drivers'] -or $script:Actions['pnp'])) {
+    try {
+        & pnputil /scan-devices 2>&1 | Out-Null
+        Start-Sleep -Seconds 5
+        $lost = @(Get-LostCodec)
+        foreach ($b in $lost) { Write-Warn ($M.codec_lost -f $b.DriverProviderName, $b.DeviceName) }
+        if ($lost.Count -gt 0 -and $codecSaved) {
+            & pnputil /add-driver (Join-Path $codecBackup '*.inf') /subdirs /install 2>&1 |
+                ForEach-Object { Write-Host "      $_" -ForegroundColor DarkGray }
+            Start-Sleep -Seconds 5
+            $lost = @(Get-LostCodec)
+        }
+        if ($lost.Count -eq 0) { Write-OK $M.codec_ok } else { Write-Warn ($M.codec_fail -f $codecBackup) }
+    } catch {
+        Write-Warn "Could not verify the audio driver: $_"
+    }
+}
 
 # ============================================================================
 #  6. File system: delete files and folders (guarded)
@@ -815,10 +986,19 @@ $removeFwd = @{
 $filesRemoved = 0
 foreach ($p in $paths) { if (Remove-Forced -Path $p @removeFwd) { $filesRemoved++ } }
 
-Write-Host "    Scanning for leftovers in System32 / SysWOW64..." -ForegroundColor DarkGray
-foreach ($dir in @("$env:SystemRoot\System32", "$env:SystemRoot\SysWOW64")) {
+# DriverStore is off limits: packages are removed only through pnputil, deleting
+# their files by hand corrupts the store. If a driver was kept, its binaries
+# live in System32 too, so the name scan is skipped altogether.
+$scanDirs = @("$env:SystemRoot\System32", "$env:SystemRoot\SysWOW64")
+if ($keptDrivers -gt 0) {
+    Write-Skipped 'System32 / SysWOW64 scan skipped: some drivers were kept'
+    $scanDirs = @()
+} else {
+    Write-Host "    Scanning for leftovers in System32 / SysWOW64..." -ForegroundColor DarkGray
+}
+foreach ($dir in $scanDirs) {
     Get-ChildItem -Path $dir -Recurse -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -match $TARGET } |
+        Where-Object { $_.Name -match $TARGET -and $_.FullName -notmatch '(?i)\\System32\\DriverStore\\' } |
         ForEach-Object { if (Remove-Forced -Path $_.FullName @removeFwd) { $filesRemoved++ } }
 }
 if ($filesRemoved -gt 0) { Mark 'files' }
@@ -831,13 +1011,14 @@ $tasksRemoved = 0
 Get-ScheduledTask -ErrorAction SilentlyContinue |
     Where-Object { $_.TaskName -match $TARGET -or $_.TaskPath -match $TARGET } |
     ForEach-Object {
+        $taskName = $_.TaskName
         if ($PSCmdlet.ShouldProcess("$($_.TaskPath)$($_.TaskName)", 'Unregister scheduled task')) {
             try {
                 Unregister-ScheduledTask -TaskName $_.TaskName -TaskPath $_.TaskPath -Confirm:$false -ErrorAction Stop
                 Write-OK "Task removed: $($_.TaskPath)$($_.TaskName)"
                 $tasksRemoved++
             } catch {
-                Write-Warn "Could not remove task '$($_.TaskName)': $_"
+                Write-Warn "Could not remove task '$taskName': $_"
             }
         }
     }
@@ -847,33 +1028,61 @@ if ($tasksRemoved -gt 0) { Mark 'tasks' } else { Write-Skipped $M.no_tasks }
 #  8. Windows Update: hide pending updates via WUA COM API
 # ============================================================================
 Write-Step $M.step_wu
+# Shared with the NahimicPolicyGuard task, so both use the same logic.
+#  - IncludePotentiallySupersededUpdates: otherwise only the newest version is
+#    returned, and hiding it makes Windows Update offer the previous one.
+#  - Without an explicit DeploymentAction the API returns 'Installation' only;
+#    the optional query is separate because not every build accepts it.
+$wuFunctions = @'
+function Find-TargetUpdate {
+    param($Searcher, [string]$Pattern, [int]$Hidden)
+    $seen = @{}
+    foreach ($action in 'Installation', 'OptionalInstallation') {
+        try {
+            $res = $Searcher.Search("IsInstalled=0 and IsHidden=$Hidden and DeploymentAction='$action'")
+        } catch {
+            if ($action -eq 'Installation') { throw }
+            continue
+        }
+        foreach ($u in $res.Updates) {
+            $text = "$($u.Title) $($u.Description)"
+            if ($u.Type -eq 2) {
+                try { $text += " $($u.DriverProvider) $($u.DriverManufacturer) $($u.DriverModel)" } catch { }
+            }
+            $key = "$($u.Identity.UpdateID)/$($u.Identity.RevisionNumber)"
+            if ($text -match $Pattern -and -not $seen.ContainsKey($key)) { $seen[$key] = $true; $u }
+        }
+    }
+}
+'@
+. ([scriptblock]::Create($wuFunctions))
+
 $wuSearcher = $null
 $wuHidden = 0
 try {
     $wuSession  = New-Object -ComObject Microsoft.Update.Session
     $wuSearcher = $wuSession.CreateUpdateSearcher()
+    $wuSearcher.IncludePotentiallySupersededUpdates = $true
 
     Write-Host "    Searching for pending updates..." -ForegroundColor DarkGray
-    $wuResult = $wuSearcher.Search("IsInstalled=0 and IsHidden=0")
-
-    if ($wuResult.Updates.Count -eq 0) {
-        Write-Skipped $M.no_updates
-    } else {
-        foreach ($upd in $wuResult.Updates) {
-            if ($upd.Title -match $TARGET -or $upd.Description -match $TARGET) {
-                if ($PSCmdlet.ShouldProcess($upd.Title, 'Hide Windows Update entry')) {
-                    try {
-                        $upd.IsHidden = $true
-                        Write-OK "Hidden: $($upd.Title)"
-                        $wuHidden++
-                    } catch {
-                        Write-Warn "Could not hide '$($upd.Title)': $_"
-                    }
-                }
+    $wuFound = @(Find-TargetUpdate -Searcher $wuSearcher -Pattern $TARGET -Hidden 0)
+    if ($wuFound.Count -eq 0) { Write-Skipped $M.no_updates }
+    foreach ($upd in $wuFound) {
+        $updTitle = $upd.Title
+        if ($PSCmdlet.ShouldProcess($updTitle, 'Hide Windows Update entry')) {
+            try {
+                $upd.IsHidden = $true
+                Write-OK "Hidden: $updTitle"
+                $wuHidden++
+            } catch {
+                Write-Warn "Could not hide '$updTitle': $_"
             }
         }
-        if ($wuHidden -eq 0) {
-            Write-Skipped "No matching updates among the $($wuResult.Updates.Count) pending entries"
+    }
+    if ($wuHidden -gt 0) {
+        # Verify: anything still visible was not really hidden.
+        foreach ($upd in @(Find-TargetUpdate -Searcher $wuSearcher -Pattern $TARGET -Hidden 0)) {
+            Write-Warn "Still offered by Windows Update: $($upd.Title)"
         }
     }
 } catch {
@@ -891,6 +1100,46 @@ if (-not $SkipBlacklist) {
     $hwIdRegPath  = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DeviceInstall\Restrictions'
     $denyListPath = "$hwIdRegPath\DenyDeviceIDs"
 
+    $knownHwIds = @(
+        'SWC\VEN_103C&AID_NAHIMIC',
+        'SWC\VEN_1462&AID_NAHIMIC',
+        'SWC\VEN_10DE&AID_NAHIMIC',
+        'SWC\VEN_1043&AID_NAHIMIC',
+        'SWC\VEN_AAF&AID_AVONH3APO3',
+        'SWC\VEN_AAF&AID_AVONH3APO4',
+        'SWC\VEN_AVOL&AID_FFFF',
+        'ROOT\NAHIMIC_MIRRORING',
+        'ROOT\NahimicBTLink',
+        'ROOT\NahimicXVAD',
+        'SWC\VEN_1043&AID_SONICSTUDIO',
+        'ROOT\SONICSTUDIO',
+        'ROOT\ASTUDIO'
+    )
+    # A-Volute APO 3 / APO 4 components: AID_0000..AID_1F02. The policy needs
+    # exact IDs (no wildcards), so the whole observed range is listed.
+    foreach ($hi in 0..0x1F) {
+        foreach ($lo in 0..2) { $knownHwIds += ('SWC\VEN_AVOL&AID_{0:X2}{1:X2}' -f $hi, $lo) }
+    }
+
+    $wuIds = @()
+    if ($wuSearcher) {
+        try {
+            foreach ($u in @(Find-TargetUpdate -Searcher $wuSearcher -Pattern $TARGET -Hidden 1)) {
+                if ($u.Type -eq 2 -and $u.DriverHardwareID) { $wuIds += $u.DriverHardwareID }
+            }
+        } catch {
+            Write-Warn "Could not read hidden updates: $_"
+        }
+    }
+
+    # Harvested IDs ($liveIds, $wuIds) are the dangerous ones: EVERYTHING goes
+    # through Test-SafeNahimicHwId so no real-hardware ID (Realtek etc.) can
+    # ever enter the deny list. Rejected IDs are logged.
+    $allHwIds = @()
+    foreach ($cand in (@($knownHwIds) + @($liveIds) + @($wuIds) | Sort-Object -Unique)) {
+        if (Test-SafeNahimicHwId $cand) { $allHwIds += $cand } else { Write-Warn ($M.hwid_rejected -f $cand) }
+    }
+
     if ($PSCmdlet.ShouldProcess('DeviceInstall Restrictions', 'Enable HW ID deny policy')) {
         try {
             if (-not (Test-Path $hwIdRegPath))  { New-Item -Path $hwIdRegPath  -Force -ErrorAction Stop | Out-Null }
@@ -898,60 +1147,20 @@ if (-not $SkipBlacklist) {
             Set-ItemProperty -Path $hwIdRegPath -Name 'DenyDeviceIDsRetroactive' -Value 1 -Type DWord -Force -ErrorAction Stop
             if (-not (Test-Path $denyListPath)) { New-Item -Path $denyListPath -Force -ErrorAction Stop | Out-Null }
 
-            $knownHwIds = @(
-                'SWC\VEN_103C&AID_NAHIMIC',
-                'SWC\VEN_1462&AID_NAHIMIC',
-                'SWC\VEN_10DE&AID_NAHIMIC',
-                'SWC\VEN_1043&AID_NAHIMIC',
-                'ROOT\NAHIMIC_MIRRORING',
-                'SWC\VEN_1043&AID_SONICSTUDIO',
-                'ROOT\SONICSTUDIO',
-                'ROOT\ASTUDIO'
-            )
-
-            $liveIds = Get-PnpDevice -ErrorAction SilentlyContinue |
-                Where-Object { $_.FriendlyName -match $TARGET } |
-                ForEach-Object { $_.HardwareID } |
-                Where-Object { $_ }
-
-            $wuIds = @()
-            if ($wuSearcher) {
-                try {
-                    $hiddenResult = $wuSearcher.Search("IsInstalled=0 and IsHidden=1")
-                    foreach ($u in $hiddenResult.Updates) {
-                        if ($u.Title -match $TARGET) {
-                            $u.DriverHardwareID | Where-Object { $_ } | ForEach-Object { $wuIds += $_ }
-                        }
-                    }
-                } catch {}
-            }
-
-            # Curated list is allowlist-conformant by construction. Harvested
-            # IDs ($liveIds, $wuIds) are the dangerous ones: filter EVERYTHING
-            # through Test-SafeNahimicHwId so no real-hardware ID (Realtek HD
-            # Audio etc.) can ever enter the deny list. Rejected IDs are logged.
-            $candidateHwIds = ($knownHwIds + $liveIds + $wuIds) | Sort-Object -Unique
-            $allHwIds = @()
-            foreach ($cand in $candidateHwIds) {
-                if (Test-SafeNahimicHwId $cand) {
-                    $allHwIds += $cand
-                } else {
-                    Write-Warn ($M.hwid_rejected -f $cand)
-                }
-            }
-
             $existingValues = @{}
             (Get-Item -Path $denyListPath -ErrorAction SilentlyContinue).Property | ForEach-Object {
                 $v = Get-ItemPropertyValue -Path $denyListPath -Name $_ -ErrorAction SilentlyContinue
                 if ($v) { $existingValues[$v] = $true }
             }
 
-            $counter = if ($existingValues.Count -gt 0) { $existingValues.Count + 1 } else { 1 }
+            $usedNames = @((Get-Item -Path $denyListPath -ErrorAction Stop).Property)
+            $counter = 1
             foreach ($hwId in $allHwIds) {
                 if ($existingValues.ContainsKey($hwId)) {
                     Write-Host "    [=] Already present: $hwId" -ForegroundColor DarkGray
                     continue
                 }
+                while ($usedNames -contains "$counter") { $counter++ }   # never overwrite an entry
                 Set-ItemProperty -Path $denyListPath -Name $counter.ToString() -Value $hwId -Type String -Force -ErrorAction Stop
                 Write-OK "Blacklisted: $hwId"
                 $counter++
@@ -973,6 +1182,8 @@ if (-not $SkipBlacklist) {
     $guardTaskName = 'NahimicPolicyGuard'
     Unregister-ScheduledTask -TaskName $guardTaskName -Confirm:$false -ErrorAction SilentlyContinue
 
+    # Single-quoted literals with doubled quotes: IDs are data, never code.
+    $idLiterals = ($allHwIds | ForEach-Object { "'" + $_.Replace("'", "''") + "'" }) -join ",`n    "
     $guardScript = @'
 $hwIdRegPath  = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DeviceInstall\Restrictions'
 $denyListPath = "$hwIdRegPath\DenyDeviceIDs"
@@ -981,38 +1192,49 @@ Set-ItemProperty -Path $hwIdRegPath -Name 'DenyDeviceIDs'            -Value 1 -T
 Set-ItemProperty -Path $hwIdRegPath -Name 'DenyDeviceIDsRetroactive' -Value 1 -Type DWord -Force
 if (-not (Test-Path $denyListPath)) { New-Item -Path $denyListPath -Force | Out-Null }
 $ids = @(
-    'SWC\VEN_103C&AID_NAHIMIC', 'SWC\VEN_1462&AID_NAHIMIC',
-    'SWC\VEN_10DE&AID_NAHIMIC', 'SWC\VEN_1043&AID_NAHIMIC',
-    'ROOT\NAHIMIC_MIRRORING',  'ROOT\NahimicBTLink',
-    'ROOT\Nahimic_Mirroring',  'ROOT\NahimicXVAD',
-    'SWC\VEN_1043&AID_SONICSTUDIO', 'ROOT\SONICSTUDIO', 'ROOT\ASTUDIO'
+    __IDS__
 )
 $existing = @{}
 (Get-Item -Path $denyListPath -ErrorAction SilentlyContinue).Property | ForEach-Object {
     $v = Get-ItemPropertyValue -Path $denyListPath -Name $_ -ErrorAction SilentlyContinue
     if ($v) { $existing[$v] = $true }
 }
-$i = if ($existing.Count -gt 0) { $existing.Count + 1 } else { 1 }
+$used = @((Get-Item -Path $denyListPath).Property)
+$i = 1
 foreach ($id in $ids) {
     if (-not $existing.ContainsKey($id)) {
+        while ($used -contains "$i") { $i++ }
         Set-ItemProperty -Path $denyListPath -Name "$i" -Value $id -Type String -Force
         $i++; $existing[$id] = $true
     }
 }
+# Hide Nahimic packages again: new versions are new updates, and packages for
+# the real codec ID cannot go in the deny list without killing the sound card.
+__WUFUNC__
+Start-Sleep -Seconds 120   # let the network come up after boot
+try {
+    $searcher = (New-Object -ComObject Microsoft.Update.Session).CreateUpdateSearcher()
+    $searcher.IncludePotentiallySupersededUpdates = $true
+    foreach ($u in @(Find-TargetUpdate -Searcher $searcher -Pattern '__TARGET__' -Hidden 0)) {
+        try { $u.IsHidden = $true } catch { }
+    }
+} catch { exit 1 }
 '@
+    $guardScript = $guardScript.Replace('__IDS__', $idLiterals).Replace('__WUFUNC__', $wuFunctions).Replace('__TARGET__', $TARGET)
 
     if ($PSCmdlet.ShouldProcess($guardTaskName, 'Register startup scheduled task')) {
         $encoded   = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($guardScript))
         $action    = New-ScheduledTaskAction    -Execute 'powershell.exe' `
                           -Argument "-NonInteractive -NoProfile -WindowStyle Hidden -EncodedCommand $encoded"
-        $trigger   = New-ScheduledTaskTrigger   -AtStartup
+        $trigger   = @((New-ScheduledTaskTrigger -AtStartup), (New-ScheduledTaskTrigger -Daily -At '12:00'))
         $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
-        $settings  = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 5) `
+        $settings  = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 30) `
+                          -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable `
                           -MultipleInstances IgnoreNew
         try {
             Register-ScheduledTask -TaskName $guardTaskName -Action $action -Trigger $trigger `
                 -Principal $principal -Settings $settings -Force `
-                -Description 'Re-applies Nahimic HW ID blacklist at startup. Survives Windows feature updates.' `
+                -Description 'Re-applies the Nahimic HW ID blacklist and hides Nahimic driver updates (startup + daily).' `
                 -ErrorAction Stop | Out-Null
             Write-OK $M.guard_created
             Mark 'guard'
@@ -1033,7 +1255,7 @@ Write-Host "`n$line" -ForegroundColor DarkGray
 Write-Host $M.summary_title   -ForegroundColor Green
 Write-Host $M.summary_actions -ForegroundColor White
 
-$labels = @{
+$labels = [ordered]@{
     uninstall = 'Win32 apps uninstalled'
     appx      = 'AppX / Store packages removed'
     services  = 'Services stopped and removed'
