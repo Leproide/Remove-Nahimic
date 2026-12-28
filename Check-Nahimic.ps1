@@ -41,7 +41,10 @@
 #>
 
 [CmdletBinding()]
-param()
+param(
+    # Also report Elevoc audio components (see Remove-Nahimic.ps1 -IncludeElevoc)
+    [switch]$IncludeElevoc
+)
 
 Set-StrictMode -Version Latest
 # Not SilentlyContinue globally: a failing probe must not read as "clean".
@@ -49,6 +52,8 @@ $ErrorActionPreference = 'Continue'
 
 # Broad pattern for structured fields (DisplayName, service/key names, paths).
 $TARGET = 'Nahimic|A[-_ ]Volute|NhNotif|\bA[-_ ]?Studio\b|Sonic[-_ ]?Studio|SonicSuite|NahimicAPO'
+
+if ($IncludeElevoc) { $TARGET += '|Elevoc' }
 
 # Narrow pattern for free-text fields (FriendlyName, Copyright) where broad
 # terms like "Studio" would cause false positives on third-party APOs
@@ -76,9 +81,15 @@ Get-AppxPackage -AllUsers -ErrorAction SilentlyContinue |
     Where-Object { $_.Name -match $TARGET -or $_.PackageFullName -match $TARGET } |
     ForEach-Object { Add-Hit "AppX package:     $($_.Name)" }
 
-Get-AppxProvisionedPackage -Online -ErrorAction SilentlyContinue |
-    Where-Object { $_.DisplayName -match $TARGET -or $_.PackageName -match $TARGET } |
-    ForEach-Object { Add-Hit "Provisioned AppX: $($_.DisplayName)" }
+# DISM cmdlets can fail under PowerShell 7 ("Class not registered"): use dism.exe.
+try {
+    $provisioned = @(Get-AppxProvisionedPackage -Online -ErrorAction Stop | ForEach-Object { $_.PackageName })
+} catch {
+    $provisioned = @(& dism.exe /English /Online /Get-ProvisionedAppxPackages 2>&1 |
+        ForEach-Object { if ("$_" -match '^\s*PackageName\s*:\s*(\S+)\s*$') { $Matches[1] } })
+    if ($LASTEXITCODE -ne 0) { Write-Warning "Could not list provisioned AppX packages (dism exit code $LASTEXITCODE)" }
+}
+$provisioned | Where-Object { $_ -match $TARGET } | ForEach-Object { Add-Hit "Provisioned AppX: $_" }
 
 # -- 3. Services ---------------------------------------------------------------
 foreach ($p in @('NahimicService','Nahimic_Mirroring','AVolute*','SonicSuite*','ASSonicStudio*','ASonicStudio*')) {
@@ -240,18 +251,20 @@ if (Test-Path $restrictionsPath) {
         Add-Block "Device-install deny policy is ACTIVE (DenyDeviceIDs=1, Retroactive=$denyRetro)"
     }
     if (Test-Path $denyListPath) {
+        $safeEntries = 0
         (Get-Item -Path $denyListPath -ErrorAction SilentlyContinue).Property | ForEach-Object {
             $v = Get-ItemPropertyValue -Path $denyListPath -Name $_ -ErrorAction SilentlyContinue
             if ($v) {
                 # Flag any entry that is NOT a Nahimic/Sonic software component -
                 # i.e. a real-hardware enumerator that must never be blocked.
-                if ($v -match '(?i)^(HDAUDIO|PCI|ACPI|USB|HID|SWD)\\') {
+                if ($v -notmatch '(?i)^(SWC|ROOT)\\') {
                     Add-Block "DANGER: deny list contains a REAL-HARDWARE id: $v"
                 } else {
-                    Add-Block "Deny list entry: $v"
+                    $safeEntries++
                 }
             }
         }
+        if ($safeEntries -gt 0) { Add-Block "Deny list entries for software components: $safeEntries" }
     }
 }
 
